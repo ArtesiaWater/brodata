@@ -823,7 +823,9 @@ class FileOrUrl(ABC):
         time_position = time_instant.find("gml:timePosition", ns)
         return pd.to_datetime(time_position.text)
 
-    def _read_data_array(self, node):
+    def _read_data_array(self, node, columns=None):
+        if self._check_single_child_with_tag(node, "DataArray"):
+            node = node[0]
         values = None
         for child in node:
             key = self._get_tag(child)
@@ -834,14 +836,19 @@ class FileOrUrl(ABC):
             elif key in ["elementCount", "elementType"]:
                 pass
             elif key == "values":
-                values = pd.read_csv(
-                    StringIO(child.text),
-                    header=None,
-                    decimal=encoding["decimalSeparator"],
-                    sep=encoding["tokenSeparator"],
-                    lineterminator=encoding["blockSeparator"],
-                    na_values=-999999,
-                )
+                if child.text is not None and child.text.strip():
+                    values = pd.read_csv(
+                        StringIO(child.text),
+                        header=None,
+                        decimal=encoding["decimalSeparator"],
+                        sep=encoding["tokenSeparator"],
+                        lineterminator=encoding["blockSeparator"],
+                        na_values=-999999,
+                    )
+                    if columns is not None and len(columns) == values.shape[1]:
+                        values.columns = columns
+                else:
+                    values = pd.DataFrame(columns=columns)
             else:
                 self._warn_unknown_tag(key)
         return values
