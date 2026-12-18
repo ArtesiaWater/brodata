@@ -66,14 +66,15 @@ class SoilFaceResearch(bro.FileOrUrl):
             else:
                 self._warn_unknown_tag(key)
 
-        if hasattr(self, "litterLayer"):
-            self.litterLayer = pd.DataFrame(self.litterLayer)
-        if hasattr(self, "soilLayer"):
-            self.soilLayer = pd.DataFrame(self.soilLayer)
-        if hasattr(self, "disturbedInterval"):
-            self.disturbedInterval = pd.DataFrame(self.disturbedInterval)
-        if hasattr(self, "investigatedInterval"):
-            self.investigatedInterval = pd.DataFrame(self.investigatedInterval)
+        for key in [
+            "litterLayer",
+            "soilLayer",
+            "layerComponent",
+            "disturbedInterval",
+        ]:
+            if hasattr(self, key):
+                setattr(self, key, pd.DataFrame(getattr(self, key)))
+        self._finalize_investigated_interval_tables()
 
     def _read_soil_face_sample_analysis(self, node):
         for child in node:
@@ -85,117 +86,13 @@ class SoilFaceResearch(bro.FileOrUrl):
             elif key in ["analysisOperator"]:
                 setattr(self, key, self._read_operator(child))
             elif key == "investigatedInterval":
-                for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key == "InvestigatedInterval":
-                        d = self._read_investigated_interval(grandchild)
-                        if hasattr(self, "investigatedInterval"):
-                            self.investigatedInterval.append(d)
-                        else:
-                            self.investigatedInterval = [d]
-                    else:
-                        self._warn_unknown_tag(key)
-            elif key in []:
-                setattr(self, key, float(child.text))
-            else:
-                self._warn_unknown_tag(key)
-
-    def _read_investigated_interval(self, node):
-        d = {}
-        for child in node:
-            key = self._get_tag(child)
-            if key in ["beginDepth", "endDepth"]:
-                d[key] = float(child.text)
-            elif key in ["characteristicModelled"]:
-                d[key] = child.text
-            elif key == "pHDetermination":
-                for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key == "PHDetermination":
-                        self._read_ph_determination(grandchild, d)
-                    else:
-                        self._warn_unknown_tag(key)
-            elif key == "particleSizeDistributionDetermination":
-                for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key == "ParticleSizeDistributionDetermination":
-                        self._read_particle_size_distribution_determination(
-                            grandchild, d
-                        )
-                    else:
-                        self._warn_unknown_tag(key)
-            elif key == "shrinkageDetermination":
-                for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key == "ShrinkageDetermination":
-                        self._read_shrinkage_determination(grandchild, d=d)
-                    else:
-                        self._warn_unknown_tag(key)
-            else:
-                self._warn_unknown_tag(key)
-        return d
-
-    def _read_shrinkage_determination(self, node, d):
-        for child in node:
-            key = self._get_tag(child)
-            if key in [
-                "determinationProcedure",
-                "determinationMethod",
-                "disturbed",
-            ]:
-                d[key] = child.text
-            elif key == "shrinkage":
-                for child in node:
-                    key = self._get_tag(child)
-                    if key == "DataArray":
-                        d["shrinkage"] = self._read_data_array(child)
-                    else:
-                        self._warn_unknown_tag(key)
-            else:
-                self._warn_unknown_tag(key)
-
-    def _read_particle_size_distribution_determination(self, node, d):
-        for child in node:
-            key = self._get_tag(child)
-            if key in [
-                "determinationProcedure",
-                "determinationMethod",
-                "particleSizeDistributionStandardised",
-                "fractionDistribution",
-                "performanceIrregularity",
-                "dispersionMethod",
-            ]:
-                d[key] = child.text
-            elif key == "nonStandardisedFraction":
-                d2 = {}
-                for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key in [
-                        "lowerBoundary",
-                        "upperBoundary",
-                        "proportion",
-                    ]:
-                        d2[key] = float(grandchild.text)
-                    else:
-                        self._warn_unknown_tag(key)
-                    if "nonStandardisedFraction" in d:
-                        d["nonStandardisedFraction"].append(d2)
-                    else:
-                        d["nonStandardisedFraction"] = [d2]
-            else:
-                self._warn_unknown_tag(key)
-        if "nonStandardisedFraction" in d:
-            d["nonStandardisedFraction"] = pd.DataFrame(d["nonStandardisedFraction"])
-
-    def _read_ph_determination(self, node, d):
-        for child in node:
-            key = self._get_tag(child)
-            if key in ["determinationProcedure", "determinationMethod"]:
-                # capitalize key but keep rest as is, and prepend pH
-                key = f"pH{key[0].upper()}{key[1:]}"
-                d[key] = child.text
-            elif key == "pH":
-                d[key] = float(child.text)
+                if not hasattr(self, key):
+                    setattr(self, key, [])
+                if self._check_single_child_with_tag(child, "InvestigatedInterval"):
+                    child = child[0]
+                interval_idx = len(self.investigatedInterval)
+                ii = self._read_investigated_interval(child, interval_idx)
+                self.investigatedInterval.append(ii)
             else:
                 self._warn_unknown_tag(key)
 
@@ -406,23 +303,24 @@ class SoilFaceResearch(bro.FileOrUrl):
                     else:
                         self._warn_unknown_tag(key)
             elif key == "layerComponent":
-                self._read_layer_component(node, layer, layer=layer)
+                layer_idx = len(getattr(self, "soilLayer", []))
+                self._read_layer_component(child, layer, layer_idx)
             else:
                 self._warn_unknown_tag(key)
 
-        if "layerComponent" in layer:
-            layer["layerComponent"] = pd.DataFrame(layer["layerComponent"])
         if hasattr(self, "soilLayer"):
             self.soilLayer.append(layer)
         else:
             self.soilLayer = [layer]
 
-    def _read_layer_component(self, node, d=None):
-        component = {}
+    def _read_layer_component(self, node, layer, layer_idx):
+        component = {
+            "soilLayer": layer_idx,
+            "upperBoundary": layer.get("upperBoundary"),
+            "lowerBoundary": layer.get("lowerBoundary"),
+        }
         self._read_children_of_children(node, d=component)
-        if "layerComponents" not in d:
-            d["layerComponents"] = []
-        d["layerComponents"].append(component)
+        self._append_analysis_rows("layerComponent", [component])
 
 
 cl = SoilFaceResearch

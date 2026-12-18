@@ -43,22 +43,19 @@ class SiteAssessmentData(bro.FileOrUrl):
                 if not hasattr(self, key):
                     self.measurementPoint = []
                 for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key == "MeasurementPoint":
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "MeasurementPoint":
                         mp = self._read_measurement_point(grandchild)
                         self.measurementPoint.append(mp)
                     else:
-                        self.warn_unknown_tag(key)
+                        self._warn_unknown_tag(key2)
             elif key == "mixedSampleAnalysis":
-                if not hasattr(self, key):
-                    self.mixedSampleAnalysis = []
                 for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key == "MixedSampleAnalysis":
-                        msa = self._read_mixed_sample_analysis(grandchild)
-                        self.mixedSampleAnalysis.append(msa)
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "MixedSampleAnalysis":
+                        self._read_mixed_sample_analysis(grandchild)
                     else:
-                        self.warn_unknown_tag(key)
+                        self._warn_unknown_tag(key2)
             else:
                 self._warn_unknown_tag(key)
 
@@ -70,51 +67,75 @@ class SiteAssessmentData(bro.FileOrUrl):
                 )
             if "name" in self.measurementPoint.columns:
                 self.measurementPoint = self.measurementPoint.set_index("name")
-        if hasattr(self, "mixedSampleAnalysis"):
-            self.mixedSampleAnalysis = pd.DataFrame(self.mixedSampleAnalysis)
+        for key in [
+            "boreholeSampleDescription",
+            "soilSampling",
+            "soilSampleAnalysis",
+            "filter",
+            "groundwaterSampling",
+            "groundwaterSampleAnalysis",
+            "mixedSampleAnalysis",
+        ]:
+            if hasattr(self, key):
+                setattr(self, key, pd.DataFrame(getattr(self, key)))
+
+    def _append_rows(self, key, rows):
+        if not rows:
+            return
+        if not hasattr(self, key):
+            setattr(self, key, [])
+        getattr(self, key).extend(rows)
 
     def _read_mixed_sample_analysis(self, node):
-        d = {}
+        meta = {}
+        analyses = []
+        soil_samplings = []
         for child in node:
             key = self._get_tag(child)
-            if key in ["identification", "name", "beginDepth", "endDepth"]:
-                d[key] = self._parse_text(child, key)
+            if key in ["identification", "name"]:
+                meta[f"mixedSampleAnalysis_{key}"] = child.text
+            elif key in ["beginDepth", "endDepth"]:
+                meta[key] = self._parse_float(child)
             elif key == "analysis":
                 for grandchild in child:
                     key2 = self._get_tag(grandchild)
                     if key2 == "Analysis":
-                        if key not in d:
-                            d[key] = []
-                        d[key].append(self._read_analysis(grandchild))
+                        analyses.append(self._read_analysis(grandchild))
                     else:
-                        self._warn_unknown_tag(key)
+                        self._warn_unknown_tag(key2)
             elif key == "soilSampling":
-                if key not in d:
-                    d[key] = []
                 if len(child) == 0:
-                    ss = {}
-                    for attrib in child.attrib:
+                    for attrib, val in child.attrib.items():
                         key2 = attrib.split("}", 1)[1]
-                        ss[key2] = child.attrib[attrib]
-                    d[key].append(ss)
+                        if key2 == "href":
+                            soil_samplings.append(val.lstrip("#"))
                 else:
                     for grandchild in child:
                         key2 = self._get_tag(grandchild)
                         if key2 == "SoilSampling":
-                            d[key].append(self._read_soil_sampling(grandchild))
+                            ss = self._read_soil_sampling(grandchild)
+                            if "id" in ss:
+                                soil_samplings.append(ss["id"])
+                            elif "identification" in ss:
+                                soil_samplings.append(ss["identification"])
                         else:
-                            self._warn_unknown_tag(key)
-
+                            self._warn_unknown_tag(key2)
             else:
                 self._warn_unknown_tag(key)
-        if "analysis" in d:
-            d["analysis"] = pd.DataFrame(d["analysis"])
-        if "soilSampling" in d:
-            d["soilSampling"] = pd.DataFrame(d["soilSampling"])
-        return d
+        if soil_samplings:
+            meta["soilSampling"] = soil_samplings
+        if analyses:
+            self._append_rows(
+                "mixedSampleAnalysis", [meta | row for row in analyses]
+            )
+        else:
+            self._append_rows("mixedSampleAnalysis", [meta])
 
     def _read_measurement_point(self, node):
         d = {}
+        borehole_nodes = []
+        soil_sampling_nodes = []
+        filter_nodes = []
         for child in node:
             key = self._get_tag(child)
             if key in ["identification", "name", "date", "finalDepth", "type"]:
@@ -128,32 +149,31 @@ class SiteAssessmentData(bro.FileOrUrl):
                     child, "BoreholeSampleDescription"
                 ):
                     child = child[0]
-                self._read_borehole_sample_description(child, d)
+                borehole_nodes.append(child)
             elif key == "soilSampling":
-                if key not in d:
-                    d[key] = []
                 if self._check_single_child_with_tag(child, "SoilSampling"):
                     child = child[0]
-                d[key].append(self._read_soil_sampling(child))
+                soil_sampling_nodes.append(child)
             elif key == "filter":
-                if key not in d:
-                    d[key] = []
                 if self._check_single_child_with_tag(child, "Filter"):
                     child = child[0]
-                d[key].append(self._read_filter(child))
+                filter_nodes.append(child)
             else:
                 self._warn_unknown_tag(key)
 
-        if "soilSampling" in d:
-            d["soilSampling"] = pd.DataFrame(d["soilSampling"])
-
-        if "filter" in d:
-            d["filter"] = pd.DataFrame(d["filter"])
+        mp_name = d.get("name", d.get("identification"))
+        for child in borehole_nodes:
+            self._read_borehole_sample_description(child, d, mp_name)
+        for child in soil_sampling_nodes:
+            self._read_soil_sampling(child, mp_name)
+        for child in filter_nodes:
+            self._read_filter(child, mp_name)
 
         return d
 
-    def _read_filter(self, node):
-        d = {}
+    def _read_filter(self, node, mp_name=None):
+        d = {"measurementPoint": mp_name}
+        gw_sampling_nodes = []
         for child in node:
             key = self._get_tag(child)
             if key in ["identification", "name", "upperBoundary", "lowerBoundary"]:
@@ -164,152 +184,151 @@ class SiteAssessmentData(bro.FileOrUrl):
                 self._read_delivered_vertical_position(child, d=d)
             elif key == "groundwaterSampling":
                 for grandchild in child:
-                    if key not in d:
-                        d[key] = []
                     key2 = self._get_tag(grandchild)
                     if key2 == "GroundwaterSampling":
-                        gs = self._read_groundwater_sampling(grandchild)
-                        d[key].append(gs)
+                        gw_sampling_nodes.append(grandchild)
                     else:
                         self._warn_unknown_tag(key2)
             else:
                 self._warn_unknown_tag(key)
-        if "groundwaterSampling" in d:
-            d["groundwaterSampling"] = pd.DataFrame(d["groundwaterSampling"])
-            # Flatten groundwaterSampleAnalysis from each sampling into a per-filter DataFrame
-            analyses = []
-            for _, samp in d["groundwaterSampling"].iterrows():
-                samp_ident = samp.get("identification", None)
-                samp_name = samp.get("name", None)
-                samp_date = samp.get("date", None)
-                if "groundwaterSampleAnalysis" in samp and isinstance(
-                    samp["groundwaterSampleAnalysis"], pd.DataFrame
-                ):
-                    gsa_df = samp["groundwaterSampleAnalysis"]
-                    for _, gsa in gsa_df.iterrows():
-                        gsa_ident = gsa.get("identification", None)
-                        gsa_name = gsa.get("name", None)
-                        if "analysis" in gsa and isinstance(
-                            gsa["analysis"], pd.DataFrame
-                        ):
-                            for _, row in gsa["analysis"].iterrows():
-                                rowd = dict(row)
-                                # keep reference to the sampling and the sample analysis id
-                                rowd["groundwaterSampling_identification"] = samp_ident
-                                rowd["groundwaterSampling_name"] = samp_name
-                                rowd["groundwaterSampling_date"] = samp_date
-                                rowd["groundwaterSampleAnalysis_identification"] = (
-                                    gsa_ident
-                                )
-                                rowd["groundwaterSampleAnalysis_name"] = gsa_name
-                                analyses.append(rowd)
-            if len(analyses) > 0:
-                d["groundwaterSampleAnalysis"] = pd.DataFrame(analyses)
-            else:
-                d["groundwaterSampleAnalysis"] = pd.DataFrame()
-            # remove analysis results from groundwaterSampling to avoid duplication
-            if "groundwaterSampleAnalysis" in d["groundwaterSampling"].columns:
-                d["groundwaterSampling"] = d["groundwaterSampling"].drop(
-                    columns=["groundwaterSampleAnalysis"]
-                )
-        return d
 
-    def _read_groundwater_sampling(self, node):
-        d = {}
+        self._append_rows("filter", [d])
+        filter_ref = {
+            "measurementPoint": mp_name,
+            "filter_identification": d.get("identification"),
+            "filter_name": d.get("name"),
+        }
+        for gw_node in gw_sampling_nodes:
+            self._read_groundwater_sampling(gw_node, filter_ref)
+
+    def _read_groundwater_sampling(self, node, filter_ref):
+        d = dict(filter_ref)
+        gsa_nodes = []
         for child in node:
             key = self._get_tag(child)
             if key in ["identification", "name", "date"]:
                 d[key] = self._parse_text(child, key)
             elif key == "groundwaterSampleAnalysis":
                 for grandchild in child:
-                    if key not in d:
-                        d[key] = []
                     key2 = self._get_tag(grandchild)
                     if key2 == "GroundwaterSampleAnalysis":
-                        gsa = self._read_groundwater_sample_analysis(grandchild)
-                        d[key].append(gsa)
+                        gsa_nodes.append(grandchild)
                     else:
                         self._warn_unknown_tag(key2)
             else:
                 self._warn_unknown_tag(key)
-        if "groundwaterSampleAnalysis" in d:
-            d["groundwaterSampleAnalysis"] = pd.DataFrame(
-                d["groundwaterSampleAnalysis"]
-            )
-        return d
 
-    def _read_groundwater_sample_analysis(self, node):
-        d = {}
+        self._append_rows("groundwaterSampling", [d])
+        samp_ref = dict(filter_ref) | {
+            "groundwaterSampling_identification": d.get("identification"),
+            "groundwaterSampling_name": d.get("name"),
+            "groundwaterSampling_date": d.get("date"),
+        }
+        for gsa_node in gsa_nodes:
+            self._read_groundwater_sample_analysis(gsa_node, samp_ref)
+
+    def _read_groundwater_sample_analysis(self, node, samp_ref):
+        gsa_meta = dict(samp_ref)
+        analyses = []
         for child in node:
             key = self._get_tag(child)
             if key in ["identification", "name"]:
-                d[key] = self._parse_text(child, key)
+                gsa_meta[f"groundwaterSampleAnalysis_{key}"] = child.text
             elif key == "analysis":
                 for grandchild in child:
                     key2 = self._get_tag(grandchild)
                     if key2 == "Analysis":
-                        if key not in d:
-                            d[key] = []
-                        d[key].append(self._read_analysis(grandchild))
+                        analyses.append(self._read_analysis(grandchild))
                     else:
                         self._warn_unknown_tag(key2)
             else:
                 self._warn_unknown_tag(key)
-        if "analysis" in d:
-            d["analysis"] = pd.DataFrame(d["analysis"])
-        return d
+        if analyses:
+            self._append_rows(
+                "groundwaterSampleAnalysis", [gsa_meta | row for row in analyses]
+            )
 
-    def _read_borehole_sample_description(self, node, d):
+    def _read_borehole_sample_description(self, node, d, mp_name=None):
         for child in node:
             key = self._get_tag(child)
             if key == "descriptiveBoreholeLog":
                 for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key == "DescriptiveBoreholeLog":
-                        if key in d:
-                            self.raise_assumed_single(key)
-                        d[key] = self._read_descriptive_borehole_log(grandchild)
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "DescriptiveBoreholeLog":
+                        dbl = self._read_descriptive_borehole_log(grandchild)
+                        layers = dbl.pop("layer", None)
+                        for k, v in dbl.items():
+                            d[k] = v
+                        if isinstance(layers, pd.DataFrame) and not layers.empty:
+                            rows = [
+                                {"measurementPoint": mp_name} | row
+                                for row in layers.to_dict(orient="records")
+                            ]
+                            self._append_rows("boreholeSampleDescription", rows)
                     else:
-                        self._warn_unknown_tag(key)
+                        self._warn_unknown_tag(key2)
             elif key == "descriptionProcedure":
                 d[key] = child.text
             else:
                 self._warn_unknown_tag(key)
 
-    def _read_soil_sampling(self, node):
-        d = {}
+    def _read_soil_sampling(self, node, mp_name=None):
+        d = {"measurementPoint": mp_name}
+        for attrib, val in node.attrib.items():
+            key = attrib.split("}", 1)[1]
+            if key == "id":
+                d[key] = val
+        ssa_nodes = []
         for child in node:
             key = self._get_tag(child)
             if key in ["identification", "name", "beginDepth", "endDepth", "date"]:
-                d[key] = self._parse_text(child, key)
+                d[key] = self._parse_text(
+                    child, key, to_float=["beginDepth", "endDepth"]
+                )
             elif key == "soilSampleAnalysis":
                 for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key == "SoilSampleAnalysis":
-                        self._read_soil_sample_analysis(grandchild, d)
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "SoilSampleAnalysis":
+                        ssa_nodes.append(grandchild)
                     else:
-                        self._warn_unknown_tag(key)
+                        self._warn_unknown_tag(key2)
             else:
                 self._warn_unknown_tag(key)
 
-    def _read_soil_sample_analysis(self, node, d):
+        self._append_rows("soilSampling", [d])
+        ss_ref = {
+            "measurementPoint": mp_name,
+            "soilSampling_id": d.get("id"),
+            "soilSampling_identification": d.get("identification"),
+            "soilSampling_name": d.get("name"),
+            "beginDepth": d.get("beginDepth"),
+            "endDepth": d.get("endDepth"),
+            "date": d.get("date"),
+        }
+        for ssa_node in ssa_nodes:
+            self._read_soil_sample_analysis(ssa_node, ss_ref)
+        return d
+
+    def _read_soil_sample_analysis(self, node, ss_ref):
+        ssa_meta = dict(ss_ref)
+        analyses = []
         for child in node:
             key = self._get_tag(child)
             if key in ["identification", "name"]:
-                d[key] = self._parse_text(child, key)
+                ssa_meta[f"soilSampleAnalysis_{key}"] = child.text
             elif key == "analysis":
                 for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key == "Analysis":
-                        if "analysis" not in d:
-                            d["analysis"] = []
-                        d["analysis"].append(self._read_analysis(grandchild))
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "Analysis":
+                        analyses.append(self._read_analysis(grandchild))
                     else:
-                        self._warn_unknown_tag(key)
+                        self._warn_unknown_tag(key2)
             else:
                 self._warn_unknown_tag(key)
-        if "analysis" in d:
-            d["analysis"] = pd.DataFrame(d["analysis"])
+        if analyses:
+            self._append_rows(
+                "soilSampleAnalysis", [ssa_meta | row for row in analyses]
+            )
 
     def _read_analysis(self, node):
         d = {}
@@ -325,6 +344,8 @@ class SiteAssessmentData(bro.FileOrUrl):
             ]:
                 to_float = ["analysisMeasurementValue"]
                 d[key] = self._parse_text(child, key, to_float=to_float)
+                if key == "analysisMeasurementValue" and "uom" in child.attrib:
+                    d["uom"] = child.attrib["uom"]
             else:
                 self._warn_unknown_tag(key)
         return d

@@ -63,6 +63,7 @@ def _get_characteristics(
     use_all_corners_of_extent=True,
     timeout=5,
     zipfile=None,
+    **kwargs,
 ):
     """
     Get characteristics of a set of registered objects for a given object class.
@@ -111,6 +112,11 @@ def _get_characteristics(
     zipfile : zipfile.ZipFile, optional
         A zipfile-object. When not None, zipfile is used to read previously downloaded
         data from. The default is None.
+    **kwargs : dict, optional
+        Additional search criteria passed directly in the JSON request body to the BRO
+        characteristics search endpoint (e.g., ``analysisType="hydrofysicaUitgebreid"``,
+        ``characteristicModelled="JA"``, ``qualityRegime="IMBRO"``). Keys with value
+        ``None`` are ignored.
 
     Returns
     -------
@@ -173,10 +179,14 @@ def _get_characteristics(
                 "lowerCorner": {"lat": lat_ll, "lon": lon_ll},
                 "upperCorner": {"lat": lat_ur, "lon": lon_ur},
             }
+        for key, value in kwargs.items():
+            if value is not None:
+                data[key] = value
         req = util.post_with_rate_limit(url, json=data, timeout=timeout)
         if req.status_code > 200:
-            root = ElementTree.fromstring(req.text)
-            FileOrUrl._check_for_rejection(root)
+            if req.text:
+                root = ElementTree.fromstring(req.text)
+                FileOrUrl._check_for_rejection(root)
             # if reading of the rejection message failed, raise a more general error
             raise (Exception((f"Retieving data from {url} failed")))
 
@@ -256,6 +266,7 @@ def _get_data_in_extent(
     index="broId",
     continue_on_error=False,
     progress_callback=None,
+    **kwargs,
 ):
     """
     Retrieve data within a specified extent for a certain bro-class.
@@ -287,6 +298,10 @@ def _get_data_in_extent(
     progress_callback : function, optional
         A callback function that takes two arguments (current, total) to report
         progress. If None, no progress reporting is done. Defaults to None.
+    **kwargs : dict, optional
+        Additional keyword arguments forwarded to `_get_characteristics` (e.g.,
+        ``tmin``, ``tmax``, ``x``, ``y``, ``radius``, ``epsg``, ``analysisType``,
+        ``characteristicModelled``).
 
     Returns
     -------
@@ -339,7 +354,13 @@ def _get_data_in_extent(
         os.makedirs(to_path)
 
     char = _get_characteristics(
-        bro_cl, extent=extent, to_file=to_file, redownload=redownload, zipfile=zipfile
+        bro_cl,
+        extent=extent,
+        to_file=to_file,
+        redownload=redownload,
+        zipfile=zipfile,
+        timeout=timeout,
+        **kwargs,
     )
 
     data = _get_data_for_bro_ids(
@@ -823,7 +844,9 @@ class FileOrUrl(ABC):
         time_position = time_instant.find("gml:timePosition", ns)
         return pd.to_datetime(time_position.text)
 
-    def _read_data_array(self, node):
+    def _read_data_array(self, node, columns=None):
+        if self._check_single_child_with_tag(node, "DataArray"):
+            node = node[0]
         values = None
         for child in node:
             key = self._get_tag(child)
@@ -834,14 +857,19 @@ class FileOrUrl(ABC):
             elif key in ["elementCount", "elementType"]:
                 pass
             elif key == "values":
-                values = pd.read_csv(
-                    StringIO(child.text),
-                    header=None,
-                    decimal=encoding["decimalSeparator"],
-                    sep=encoding["tokenSeparator"],
-                    lineterminator=encoding["blockSeparator"],
-                    na_values=-999999,
-                )
+                if child.text is not None and child.text.strip():
+                    values = pd.read_csv(
+                        StringIO(child.text),
+                        header=None,
+                        decimal=encoding["decimalSeparator"],
+                        sep=encoding["tokenSeparator"],
+                        lineterminator=encoding["blockSeparator"],
+                        na_values=-999999,
+                    )
+                    if columns is not None and len(columns) == values.shape[1]:
+                        values.columns = columns
+                else:
+                    values = pd.DataFrame(columns=columns)
             else:
                 self._warn_unknown_tag(key)
         return values
@@ -1077,6 +1105,689 @@ class FileOrUrl(ABC):
                         self._warn_unknown_tag(key)
             else:
                 self._warn_unknown_tag(key)
+
+    _INVESTIGATED_INTERVAL_TABLES = (
+        "investigatedInterval",
+        "pHDetermination",
+        "particleSizeDistributionDetermination",
+        "organicMatterContentDetermination",
+        "organicCarbonContentDetermination",
+        "dryBulkDensityDetermination",
+        "shrinkageDetermination",
+        "hydraulicConductivityDetermination",
+        "hydraulicConductivityChange",
+        "waterretentionDeterminationStepwise",
+        "waterContentAndConductivityUnderDecreasingSoilWaterPotentialDetermination",
+        "waterretentionEvaporation",
+        "waterContentAndConductivityUnderDecreasingSoilWaterPotential",
+        "hydrophysicalCharacteristicsModelling",
+        "waterretentionCharacteristic",
+        "hydraulicConductivityCharacteristic",
+        "consistencyLimitsDetermination",
+        "plasticityAtSpecificWaterContent",
+        "waterContentDetermination",
+        "volumetricMassDensityDetermination",
+        "volumetricMassDensitySolidsDetermination",
+    )
+
+    @staticmethod
+    def _set_or_append(d, key, value):
+        if key in d:
+            if not isinstance(d[key], list):
+                d[key] = [d[key]]
+            d[key].append(value)
+        else:
+            d[key] = value
+
+    def _append_analysis_rows(self, key, rows):
+        if not rows:
+            return
+        if not hasattr(self, key):
+            setattr(self, key, [])
+        getattr(self, key).extend(rows)
+
+    @staticmethod
+    def _expand_rows(base, series):
+        if isinstance(series, pd.DataFrame) and not series.empty:
+            return [base | row for row in series.to_dict(orient="records")]
+        if isinstance(series, list) and len(series) > 0:
+            return [base | row for row in series]
+        return [base]
+
+    def _finalize_investigated_interval_tables(self):
+        for key in self._INVESTIGATED_INTERVAL_TABLES:
+            if hasattr(self, key) and not isinstance(getattr(self, key), pd.DataFrame):
+                setattr(self, key, pd.DataFrame(getattr(self, key)))
+
+    def _read_investigated_interval(self, node, interval_idx):
+        d = {}
+        determinations = []
+        for child in node:
+            key = self._get_tag(child)
+            if key in ["beginDepth", "endDepth"]:
+                d[key] = self._parse_float(child)
+            elif key in [
+                "locationSpecific",
+                "characteristicModelled",
+                "sampleQuality",
+                "analysisType",
+                "waterContentDetermined",
+                "organicMatterContentDetermined",
+                "carbonateContentDetermined",
+                "volumetricMassDensityDetermined",
+                "volumetricMassDensitySolidsDetermined",
+                "described",
+            ]:
+                d[key] = child.text
+            elif key == "horizonCode":
+                self._set_or_append(d, key, child.text)
+            elif key in [
+                "pHDetermination",
+                "particleSizeDistributionDetermination",
+                "organicMatterContentDetermination",
+                "organicCarbonContentDetermination",
+                "dryBulkDensityDetermination",
+                "shrinkageDetermination",
+                "hydraulicConductivityDetermination",
+                "waterretentionDeterminationStepwise",
+                "waterContentAndConductivityUnderDecreasingSoilWaterPotentialDetermination",
+                "hydrophysicalCharacteristicsModelling",
+                "consistencyLimitsDetermination",
+                "waterContentDetermination",
+                "volumetricMassDensityDetermination",
+                "volumetricMassDensitySolidsDetermination",
+            ]:
+                determinations.append((key, child))
+            else:
+                self._warn_unknown_tag(key)
+
+        interval_ref = {
+            "investigatedInterval": interval_idx,
+            "beginDepth": d.get("beginDepth"),
+            "endDepth": d.get("endDepth"),
+        }
+
+        for key, child in determinations:
+            if key == "pHDetermination":
+                if self._check_single_child_with_tag(child, "PHDetermination"):
+                    child = child[0]
+                ph = self._read_ph_determination(child)
+                self._append_analysis_rows(key, [interval_ref | ph])
+            elif key == "particleSizeDistributionDetermination":
+                if self._check_single_child_with_tag(
+                    child, "ParticleSizeDistributionDetermination"
+                ):
+                    nodes = [child[0]]
+                else:
+                    nodes = [child]
+                for subnode in nodes:
+                    psdd = self._read_particle_size_distribution_determination(subnode)
+                    fractions = psdd.pop("nonStandardisedFraction", None)
+                    self._append_analysis_rows(
+                        key, self._expand_rows(interval_ref | psdd, fractions)
+                    )
+            elif key == "organicMatterContentDetermination":
+                if self._check_single_child_with_tag(
+                    child, "OrganicMatterContentDetermination"
+                ):
+                    child = child[0]
+                omc = self._read_organic_matter_content_determination(child)
+                self._append_analysis_rows(key, [interval_ref | omc])
+            elif key == "organicCarbonContentDetermination":
+                if self._check_single_child_with_tag(
+                    child, "organicCarbonContentDetermination"
+                ) or self._check_single_child_with_tag(
+                    child, "OrganicCarbonContentDetermination"
+                ):
+                    child = child[0]
+                occ = self._read_organic_carbon_content_determination(child)
+                self._append_analysis_rows(key, [interval_ref | occ])
+            elif key == "dryBulkDensityDetermination":
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "DryBulkDensityDetermination":
+                        dbd = self._read_dry_bulk_density_determination(grandchild)
+                        self._append_analysis_rows(key, [interval_ref | dbd])
+                    else:
+                        self._warn_unknown_tag(key2)
+            elif key == "shrinkageDetermination":
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "ShrinkageDetermination":
+                        sd = self._read_shrinkage_determination(grandchild)
+                        shrinkage = sd.pop("shrinkage", None)
+                        self._append_analysis_rows(
+                            key, self._expand_rows(interval_ref | sd, shrinkage)
+                        )
+                    else:
+                        self._warn_unknown_tag(key2)
+            elif key == "hydraulicConductivityDetermination":
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "HydraulicConductivityDetermination":
+                        hc = self._read_hydraulic_conductivity_determination(grandchild)
+                        hc_change = hc.pop("hydraulicConductivityChange", None)
+                        self._append_analysis_rows(key, [interval_ref | hc])
+                        if isinstance(hc_change, pd.DataFrame) and not hc_change.empty:
+                            ref = interval_ref | {
+                                "determinationId": hc.get("determinationId")
+                            }
+                            self._append_analysis_rows(
+                                "hydraulicConductivityChange",
+                                self._expand_rows(ref, hc_change),
+                            )
+                    else:
+                        self._warn_unknown_tag(key2)
+            elif key == "waterretentionDeterminationStepwise":
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "WaterretentionDeterminationStepwise":
+                        wrs = self._read_waterretention_determination_stepwise(
+                            grandchild
+                        )
+                        wr = wrs.pop("waterretention", None)
+                        self._append_analysis_rows(
+                            key, self._expand_rows(interval_ref | wrs, wr)
+                        )
+                    else:
+                        self._warn_unknown_tag(key2)
+            elif (
+                key
+                == "waterContentAndConductivityUnderDecreasingSoilWaterPotentialDetermination"
+            ):
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if (
+                        key2
+                        == "WaterContentAndConductivityUnderDecreasingSoilWaterPotentialDetermination"
+                    ):
+                        wcc = self._read_water_content_and_conductivity_determination(
+                            grandchild
+                        )
+                        evap = wcc.pop("waterretentionEvaporation", None)
+                        cond = wcc.pop(
+                            "waterContentAndConductivityUnderDecreasingSoilWaterPotential",
+                            None,
+                        )
+                        self._append_analysis_rows(key, [interval_ref | wcc])
+                        ref = interval_ref | {
+                            "determinationId": wcc.get("determinationId")
+                        }
+                        if isinstance(evap, pd.DataFrame) and not evap.empty:
+                            self._append_analysis_rows(
+                                "waterretentionEvaporation",
+                                self._expand_rows(ref, evap),
+                            )
+                        if isinstance(cond, pd.DataFrame) and not cond.empty:
+                            self._append_analysis_rows(
+                                "waterContentAndConductivityUnderDecreasingSoilWaterPotential",
+                                self._expand_rows(ref, cond),
+                            )
+                    else:
+                        self._warn_unknown_tag(key2)
+            elif key == "hydrophysicalCharacteristicsModelling":
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "HydrophysicalCharacteristicsModelling":
+                        hcm = self._read_hydrophysical_characteristics_modelling(
+                            grandchild
+                        )
+                        wrc = hcm.pop("waterretentionCharacteristic", None)
+                        hcc = hcm.pop("hydraulicConductivityCharacteristic", None)
+                        self._append_analysis_rows(key, [interval_ref | hcm])
+                        mod_ref = interval_ref | {
+                            "modellingProcedure": hcm.get("modellingProcedure"),
+                            "modellingMethod": hcm.get("modellingMethod"),
+                        }
+                        if wrc is not None:
+                            rc = wrc.pop("retentionCurve", None)
+                            self._append_analysis_rows(
+                                "waterretentionCharacteristic",
+                                self._expand_rows(mod_ref | wrc, rc),
+                            )
+                        if hcc is not None:
+                            hc_curve = hcc.pop("hydraulicConductivityCurve", None)
+                            self._append_analysis_rows(
+                                "hydraulicConductivityCharacteristic",
+                                self._expand_rows(mod_ref | hcc, hc_curve),
+                            )
+                    else:
+                        self._warn_unknown_tag(key2)
+            elif key == "consistencyLimitsDetermination":
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "ConsistencyLimitsDetermination":
+                        cld = self._read_consistency_limits_determination(grandchild)
+                        plasticity = cld.pop("plasticityAtSpecificWaterContent", None)
+                        self._append_analysis_rows(key, [interval_ref | cld])
+                        if plasticity:
+                            self._append_analysis_rows(
+                                "plasticityAtSpecificWaterContent",
+                                [interval_ref | row for row in plasticity],
+                            )
+                    else:
+                        self._warn_unknown_tag(key2)
+            elif key == "waterContentDetermination":
+                wcd = self._read_water_content_determination(child)
+                self._append_analysis_rows(key, [interval_ref | wcd])
+            elif key == "volumetricMassDensityDetermination":
+                vmd = self._read_volumetric_mass_density_determination(child)
+                self._append_analysis_rows(key, [interval_ref | vmd])
+            elif key == "volumetricMassDensitySolidsDetermination":
+                vmds = self._read_volumetric_mass_density_solids_determination(child)
+                self._append_analysis_rows(key, [interval_ref | vmds])
+
+        return d
+
+    def _read_ph_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in ["determinationProcedure", "determinationMethod"]:
+                d[key] = child.text
+            elif key == "pH":
+                d[key] = self._parse_float(child)
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_shrinkage_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationProcedure",
+                "determinationMethod",
+                "disturbed",
+            ]:
+                d[key] = child.text
+            elif key == "temperature":
+                d[key] = self._parse_float(child)
+            elif key == "materialIrregularity":
+                self._set_or_append(d, key, child.text)
+            elif key == "shrinkage":
+                d[key] = self._read_data_array(
+                    child, columns=["mass", "volume", "height", "diameter"]
+                )
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_dry_bulk_density_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationProcedure",
+                "determinationMethod",
+                "dryingTemperature",
+                "volumeWaterSaturated",
+            ]:
+                d[key] = child.text
+            elif key in ["ringDiameter", "ringHeight", "dryBulkDensity"]:
+                d[key] = self._parse_float(child)
+            elif key == "materialIrregularity":
+                self._set_or_append(d, key, child.text)
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_hydraulic_conductivity_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationId",
+                "determinationProcedure",
+                "determinationMethod",
+                "verticallySampled",
+                "flowDownwards",
+                "usedMedium",
+                "waterDegassed",
+                "performanceIrregularity",
+            ]:
+                d[key] = child.text
+            elif key in [
+                "ringDiameter",
+                "ringHeight",
+                "temperature",
+                "saturatedHydraulicConductivity",
+            ]:
+                d[key] = self._parse_float(child)
+            elif key == "materialIrregularity":
+                self._set_or_append(d, key, child.text)
+            elif key == "hydraulicConductivityChange":
+                d[key] = self._read_data_array(child)
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_waterretention_determination_stepwise(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationId",
+                "determinationProcedure",
+                "determinationMethod",
+                "ringSampleUsed",
+                "adsorptive",
+                "dryingTemperature",
+                "dryingPeriod",
+                "determinationMethodVolumetricWaterContent",
+                "saltCorrectionMethod",
+            ]:
+                d[key] = child.text
+            elif key in [
+                "ringDiameter",
+                "ringHeight",
+                "temperature",
+                "relativeHumidity",
+                "dryBulkDensity",
+            ]:
+                d[key] = self._parse_float(child)
+            elif key == "materialIrregularity":
+                self._set_or_append(d, key, child.text)
+            elif key == "waterretention":
+                d[key] = self._read_data_array(
+                    child,
+                    columns=[
+                        "soilWaterPotential",
+                        "volumetricWaterContent",
+                        "massWaterContent",
+                    ],
+                )
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_water_content_and_conductivity_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationId",
+                "determinationProcedure",
+                "determinationMethod",
+                "verticallySampled",
+                "filmUsed",
+            ]:
+                d[key] = child.text
+            elif key in [
+                "ringDiameter",
+                "ringHeight",
+                "temperature",
+                "relativeHumidity",
+                "dryBulkDensity",
+            ]:
+                d[key] = self._parse_float(child)
+            elif key == "materialIrregularity":
+                self._set_or_append(d, key, child.text)
+            elif key == "overviewTensiometerCharacteristics":
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    col = f"tensiometer{key2[0].upper()}{key2[1:]}"
+                    if key2 == "number":
+                        d[col] = int(grandchild.text)
+                    elif key2 in [
+                        "length",
+                        "diameter",
+                        "depth1",
+                        "depth2",
+                        "depth3",
+                        "depth4",
+                    ]:
+                        d[col] = self._parse_float(grandchild)
+                    else:
+                        self._warn_unknown_tag(key2)
+            elif key == "waterretentionEvaporation":
+                d[key] = self._read_data_array(
+                    child,
+                    columns=[
+                        "elapsedTime",
+                        "soilWaterPotentialDepth1",
+                        "soilWaterPotentialDepth2",
+                        "soilWaterPotentialDepth3",
+                        "soilWaterPotentialDepth4",
+                        "volumetricWaterContent",
+                    ],
+                )
+            elif key == "waterContentAndConductivityUnderDecreasingSoilWaterPotential":
+                d[key] = self._read_data_array(
+                    child,
+                    columns=[
+                        "soilWaterPotential",
+                        "volumetricWaterContent",
+                        "hydraulicConductivity",
+                    ],
+                )
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_hydrophysical_characteristics_modelling(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key == "determinationId":
+                if key not in d:
+                    d[key] = []
+                d[key].append(child.text)
+            elif key in ["modellingProcedure", "modellingMethod"]:
+                d[key] = child.text
+            elif key == "waterretentionCharacteristic":
+                wrc = {}
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 in [
+                        "volumetricWaterContentAtSaturation",
+                        "residualVolumetricWaterContent",
+                    ]:
+                        wrc[key2] = self._parse_float(grandchild)
+                    elif key2 == "simpleCurve":
+                        wrc[key2] = grandchild.text
+                    elif key2 == "retentionCurve":
+                        wrc[key2] = self._read_data_array(
+                            grandchild,
+                            columns=[
+                                "shapefactorAlpha",
+                                "shapefactorN",
+                                "shapefactorM",
+                                "weightfactor",
+                            ],
+                        )
+                    else:
+                        self._warn_unknown_tag(key2)
+                d[key] = wrc
+            elif key == "hydraulicConductivityCharacteristic":
+                hcc = {}
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 == "modelledSaturatedHydraulicConductivity":
+                        hcc[key2] = self._parse_float(grandchild)
+                    elif key2 == "simpleCurve":
+                        hcc[key2] = grandchild.text
+                    elif key2 == "hydraulicConductivityCurve":
+                        hcc[key2] = self._read_data_array(
+                            grandchild,
+                            columns=[
+                                "shapefactorAlpha",
+                                "shapefactorN",
+                                "shapefactorM",
+                                "shapefactorLambda",
+                                "weightfactor",
+                            ],
+                        )
+                    else:
+                        self._warn_unknown_tag(key2)
+                d[key] = hcc
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_organic_matter_content_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationProcedure",
+                "determinationMethod",
+                "lutumCorrectionApplied",
+                "freeIronCorrectionApplied",
+            ]:
+                d[key] = child.text
+            elif key in ["reportingLimit", "organicMatterContent"]:
+                d[key] = self._parse_float(child)
+            elif key in ["removedMaterial", "performanceIrregularity"]:
+                self._set_or_append(d, key, child.text)
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_organic_carbon_content_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationProcedure",
+                "determinationMethod",
+                "performanceIrregularity",
+            ]:
+                d[key] = child.text
+            elif key in ["reportingLimit", "organicCarbonContent"]:
+                d[key] = self._parse_float(child)
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_water_content_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationProcedure",
+                "determinationMethod",
+                "sampleMoistness",
+                "removedMaterial",
+            ]:
+                d[key] = child.text
+            elif key == "determinationResult":
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 in ["waterContent"]:
+                        d[key2] = self._parse_float(grandchild)
+                    elif key2 in [
+                        "dryingTemperature",
+                        "dryingPeriod",
+                        "saltCorrectionMethod",
+                    ]:
+                        d[key2] = grandchild.text
+                    else:
+                        self._warn_unknown_tag(key2)
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_volumetric_mass_density_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationProcedure",
+                "determinationMethod",
+                "sampleMoistness",
+            ]:
+                d[key] = child.text
+            elif key in ["volumetricMassDensity"]:
+                d[key] = self._parse_float(child)
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_volumetric_mass_density_solids_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationProcedure",
+                "determinationMethod",
+                "usedMedium",
+                "sampleContainerVolume",
+                "removedMaterial",
+            ]:
+                d[key] = child.text
+            elif key in ["volumetricMassDensitySolids"]:
+                d[key] = self._parse_float(child)
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_particle_size_distribution_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationProcedure",
+                "determinationMethod",
+                "particleSizeDistributionStandardised",
+                "fractionDistribution",
+                "performanceIrregularity",
+                "dispersionMethod",
+            ]:
+                d[key] = child.text
+            elif key == "nonStandardisedFraction":
+                if key not in d:
+                    d[key] = []
+                d2 = {}
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 in ["lowerBoundary", "upperBoundary"]:
+                        d2[key2] = int(grandchild.text)
+                    elif key2 in ["proportion"]:
+                        d2[key2] = self._parse_float(grandchild)
+                    else:
+                        self._warn_unknown_tag(key2)
+                d[key].append(d2)
+            else:
+                self._warn_unknown_tag(key)
+        return d
+
+    def _read_consistency_limits_determination(self, node):
+        d = {}
+        for child in node:
+            key = self._get_tag(child)
+            if key in [
+                "determinationProcedure",
+                "determinationMethod",
+                "usedMedium",
+                "conusType",
+            ]:
+                d[key] = child.text
+            elif key in [
+                "fractionLarger500um",
+                "liquidLimit",
+                "plasticLimit",
+                "plasticityIndex",
+            ]:
+                d[key] = self._parse_float(child)
+            elif key == "performanceIrregularity":
+                if key not in d:
+                    d[key] = []
+                d[key].append(child.text)
+            elif key == "plasticityAtSpecificWaterContent":
+                if key not in d:
+                    d[key] = []
+                d2 = {}
+                for grandchild in child:
+                    key2 = self._get_tag(grandchild)
+                    if key2 in ["waterContent", "penetrationDepth"]:
+                        d2[key2] = self._parse_float(grandchild)
+                    else:
+                        self._warn_unknown_tag(key2)
+                d[key].append(d2)
+            else:
+                self._warn_unknown_tag(key)
+        return d
 
 
 def get_bronhouders(index="kvk", **kwargs):

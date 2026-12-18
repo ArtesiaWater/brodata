@@ -75,12 +75,12 @@ class _BoreholeResearch(bro.FileOrUrl):
             "completedInterval",
             "boredInterval",
             "sampledInterval",
-            "investigatedInterval",
             "boringVelocity",
             "excavatedLayer",
         ]:
             if hasattr(self, key):
                 setattr(self, key, pd.DataFrame(getattr(self, key)))
+        self._finalize_investigated_interval_tables()
 
     def _read_boring(self, node):
         for child in node:
@@ -164,194 +164,11 @@ class _BoreholeResearch(bro.FileOrUrl):
                 # Check if there's an InvestigatedInterval wrapper element
                 if self._check_single_child_with_tag(child, "InvestigatedInterval"):
                     child = child[0]
-                ii = self._read_investigated_interval(child)
+                interval_idx = len(self.investigatedInterval)
+                ii = self._read_investigated_interval(child, interval_idx)
                 self.investigatedInterval.append(ii)
             else:
                 self._warn_unknown_tag(key)
-
-    def _read_investigated_interval(self, node):
-        d = {}
-        for child in node:
-            key = self._get_tag(child)
-            if key in ["beginDepth", "endDepth"]:
-                d[key] = self._parse_float(child)
-            elif key in [
-                "locationSpecific",
-                "sampleQuality",
-                "analysisType",
-                "waterContentDetermined",
-                "organicMatterContentDetermined",
-                "carbonateContentDetermined",
-                "volumetricMassDensityDetermined",
-                "volumetricMassDensitySolidsDetermined",
-                "described",
-            ]:
-                d[key] = child.text
-            elif key == "particleSizeDistributionDetermination":
-                if key not in d:
-                    d[key] = []
-                for grandchild in child:
-                    key2 = self._get_tag(grandchild)
-                    if key2 == "ParticleSizeDistributionDetermination":
-                        psdd = self._read_particle_size_distribution_determination(
-                            grandchild
-                        )
-                        d[key].append(psdd)
-                    else:
-                        self._warn_unknown_tag(key2)
-            elif key == "consistencyLimitsDetermination":
-                if key not in d:
-                    d[key] = []
-                for grandchild in child:
-                    key2 = self._get_tag(grandchild)
-                    if key2 == "ConsistencyLimitsDetermination":
-                        cld = self._read_consistency_limits_determination(grandchild)
-                        d[key].append(cld)
-                    else:
-                        self._warn_unknown_tag(key2)
-            elif key == "waterContentDetermination":
-                d[key] = self._read_water_content_determination(child)
-            elif key == "volumetricMassDensityDetermination":
-                d[key] = self._read_volumetric_mass_density_determination(child)
-            elif key == "volumetricMassDensitySolidsDetermination":
-                d[key] = self._read_volumetric_mass_density_solids_determination(child)
-            else:
-                self._warn_unknown_tag(key)
-        if "particleSizeDistributionDetermination" in d:
-            d["particleSizeDistributionDetermination"] = pd.DataFrame(
-                d["particleSizeDistributionDetermination"]
-            )
-        if "consistencyLimitsDetermination" in d:
-            d["consistencyLimitsDetermination"] = pd.DataFrame(
-                d["consistencyLimitsDetermination"]
-            )
-        return d
-
-    def _read_water_content_determination(self, node):
-        d = {}
-        for child in node:
-            key = self._get_tag(child)
-            if key in [
-                "determinationProcedure",
-                "determinationMethod",
-                "sampleMoistness",
-                "removedMaterial",
-            ]:
-                d[key] = child.text
-            elif key == "determinationResult":
-                for grandchild in child:
-                    key = self._get_tag(grandchild)
-                    if key in ["waterContent"]:
-                        d[key] = self._parse_float(grandchild)
-                    elif key in [
-                        "dryingTemperature",
-                        "dryingPeriod",
-                        "saltCorrectionMethod",
-                    ]:
-                        d[key] = grandchild.text
-                    else:
-                        self._warn_unknown_tag(key)
-                d[key] = self._parse_float(child)
-            else:
-                self._warn_unknown_tag(key)
-        return d
-
-    def _read_volumetric_mass_density_determination(self, node):
-        d = {}
-        for child in node:
-            key = self._get_tag(child)
-            if key in [
-                "determinationProcedure",
-                "determinationMethod",
-                "sampleMoistness",
-            ]:
-                d[key] = child.text
-            elif key in ["volumetricMassDensity"]:
-                d[key] = self._parse_float(child)
-
-    def _read_volumetric_mass_density_solids_determination(self, node):
-        d = {}
-        for child in node:
-            key = self._get_tag(child)
-            if key in [
-                "determinationProcedure",
-                "determinationMethod",
-                "usedMedium",
-                "sampleContainerVolume",
-                "removedMaterial",
-            ]:
-                d[key] = child.text
-            elif key in ["volumetricMassDensitySolids"]:
-                d[key] = self._parse_float(child)
-
-    def _read_particle_size_distribution_determination(self, node):
-        d = {}
-        for child in node:
-            key = self._get_tag(child)
-            if key in [
-                "determinationProcedure",
-                "determinationMethod",
-                "particleSizeDistributionStandardised",
-                "dispersionMethod",
-            ]:
-                d[key] = child.text
-            elif key == "nonStandardisedFraction":
-                if key not in d:
-                    d[key] = []
-                d2 = {}
-                for grandchild in child:
-                    key2 = self._get_tag(grandchild)
-                    if key2 in ["lowerBoundary", "upperBoundary"]:
-                        d2[key2] = int(grandchild.text)
-                    elif key2 in ["proportion"]:
-                        d2[key2] = self._parse_float(grandchild)
-                    else:
-                        self._warn_unknown_tag(key2)
-                d[key].append(d2)
-            else:
-                self._warn_unknown_tag(key)
-        if "nonStandardisedFraction" in d:
-            d["nonStandardisedFraction"] = pd.DataFrame(d["nonStandardisedFraction"])
-        return d
-
-    def _read_consistency_limits_determination(self, node):
-        d = {}
-        for child in node:
-            key = self._get_tag(child)
-            if key in [
-                "determinationProcedure",
-                "determinationMethod",
-                "usedMedium",
-                "conusType",
-            ]:
-                d[key] = child.text
-            elif key in [
-                "fractionLarger500um",
-                "liquidLimit",
-                "plasticLimit",
-                "plasticityIndex",
-            ]:
-                d[key] = self._parse_float(child)
-            elif key == "performanceIrregularity":
-                if key not in d:
-                    d[key] = []
-                d[key].append(child.text)
-            elif key == "plasticityAtSpecificWaterContent":
-                if key not in d:
-                    d[key] = []
-                d2 = {}
-                for grandchild in child:
-                    key2 = self._get_tag(grandchild)
-                    if key2 in ["waterContent", "penetrationDepth"]:
-                        d2[key2] = self._parse_float(grandchild)
-
-            else:
-                self._warn_unknown_tag(key)
-        if "plasticityAtSpecificWaterContent" in d:
-            d["plasticityAtSpecificWaterContent"] = pd.DataFrame(
-                d["plasticityAtSpecificWaterContent"]
-            )
-        return d
 
     def _read_interval(self, node, key):
         if not hasattr(self, key):
@@ -665,6 +482,10 @@ def get_characteristics(bhr_class=GeotechnicalBoreholeResearch, **kwargs):
     timeout : int or float, optional
         A number indicating how many seconds to wait for the client to make a connection
         and/or send a response. The default is 5.
+    **kwargs : dict, optional
+        Additional search criteria passed directly in the JSON request body to the BRO
+        characteristics search endpoint (e.g., ``analysisType="hydrofysicaUitgebreid"``,
+        ``characteristicModelled="JA"``).
 
     Returns
     -------
