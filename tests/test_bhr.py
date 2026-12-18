@@ -154,3 +154,15 @@ def test_get_bhr_in_extent():
     colors = brodata.plot.lithology_colors.copy()
     colors["kleiigeHumus"] = colors["klei"]
     brodata.plot.lithology_along_line(gdf, line, "bro", colors=colors)
+
+
+def test_get_bhrp_characteristics_with_criteria():
+    gdf = brodata.bhr.get_characteristics(
+        brodata.bhr.PedologicalBoreholeResearch,
+        x=171402,
+        y=504777,
+        radius=500,
+        analysisType="hydrofysicaUitgebreid",
+        characteristicModelled="JA",
+    )
+    assert "BHR000000346012" in gdf.index
